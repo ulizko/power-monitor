@@ -1,0 +1,388 @@
+substitutions:
+  logger_ip: "192.168.50.201"   # Solarman logger IP (reserve it in the router's DHCP)
+  logger_sn: !secret solarman_logger_sn  # logger serial number from the stick's label
+  plug_ip: "192.168.50.113"     # boiler Tuya plug (reserve it in the router's DHCP)
+  tuya_key: !secret tuya_key
+  tg_token: !secret telegram_token
+  tg_chat: !secret telegram_chat_id
+
+esphome:
+  name: power-monitor
+  includes:
+    - solarman_v5.h
+    - boiler_gate.h
+    - tuya_v35.h
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+  logs:
+    http_request: NONE  # its error line prints the URL, which holds the bot token
+
+http_request:
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  power_save_mode: none
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+web_server:
+  port: 80
+  auth:
+    type: digest
+    username: power
+    password: !secret web_password
+
+globals:
+  - id: shutdown_latched
+    type: bool
+    initial_value: "false"
+  - id: read_failures
+    type: int
+    initial_value: "0"
+  - id: boiler_want
+    type: bool
+    restore_value: true
+    initial_value: "true"
+  - id: boiler_allowed
+    type: bool
+    initial_value: "true"
+  - id: plug_ok
+    type: bool
+    initial_value: "false"
+  - id: plug_on
+    type: bool
+    initial_value: "false"
+  - id: plug_cmd
+    type: int
+    initial_value: "-1"
+  - id: grid_lost_ms
+    type: uint32_t
+    initial_value: "0"
+
+interval:
+  - interval: 60s
+    then:
+      - lambda: |-
+          static uint8_t backoff_polls = 0;
+          if (backoff_polls) {
+            backoff_polls--;
+            return;
+          }
+          uint16_t r[41];  // holding registers 150..190
+          if (!solarman_read("${logger_ip}", ${logger_sn}UL, 150, 41, r)) {
+            if (++id(read_failures) == 3) {
+              for (auto *s : {id(soc), id(battery_voltage), id(battery_power), id(grid_voltage),
+                              id(grid_power), id(load_power)})
+                s->publish_state(NAN);
+            }
+            if (id(read_failures) % 3 == 0) backoff_polls = 5;
+            return;
+          }
+          id(read_failures) = 0;
+          id(grid_voltage).publish_state(r[150 - 150] * 0.1f);
+          id(grid_power).publish_state((int16_t) r[169 - 150]);
+          id(load_power).publish_state((int16_t) r[178 - 150]);
+          id(battery_voltage).publish_state(r[183 - 150] * 0.01f);
+          id(soc).publish_state(r[184 - 150]);
+          id(battery_power).publish_state((int16_t) r[190 - 150]);
+  - interval: 10s
+    then:
+      - script.execute: boiler_sync
+
+sensor:
+  - platform: template
+    id: soc
+    name: Battery SOC
+    unit_of_measurement: "%"
+  - platform: template
+    id: battery_voltage
+    name: Battery voltage
+    unit_of_measurement: "V"
+    accuracy_decimals: 2
+  - platform: template
+    id: battery_power
+    name: Battery power
+    unit_of_measurement: "W"
+  - platform: template
+    id: grid_voltage
+    name: Grid voltage
+    unit_of_measurement: "V"
+    accuracy_decimals: 1
+  - platform: template
+    id: grid_power
+    name: Grid power
+    unit_of_measurement: "W"
+  - platform: template
+    id: load_power
+    name: Load power
+    unit_of_measurement: "W"
+  - platform: template
+    id: boiler_power
+    name: Boiler power
+    unit_of_measurement: "W"
+  - platform: wifi_signal
+    name: Wi-Fi signal
+    update_interval: 10s
+
+binary_sensor:
+  - platform: template
+    id: boiler_heating
+    name: Boiler heating
+
+  - platform: template
+    id: grid_ok
+    name: Grid
+    lambda: return id(grid_voltage).state > 180;
+    filters:
+      - delayed_on: 10s
+      - delayed_off: 10s
+
+  - platform: template
+    id: grid_stable
+    lambda: return id(grid_voltage).state > 180;
+    filters:
+      - delayed_on: 5min
+
+  - platform: template
+    id: shutdown_request
+    name: Shutdown request
+    lambda: |-
+      if (!id(grid_ok).state && id(soc).state <= 20) id(shutdown_latched) = true;
+      if (id(grid_stable).state || id(soc).state >= 40) id(shutdown_latched) = false;
+      return id(shutdown_latched);
+    filters:
+      - delayed_on: 2min
+    on_press:
+      - script.execute:
+          id: tg
+          text: !lambda 'return str_sprintf("🔴 Сервер вимикається: мережі немає, батарея %.0f%%", id(soc).state);'
+    on_release:
+      - script.execute:
+          id: tg
+          text: !lambda 'return str_sprintf("🟢 Будимо сервер, батарея %.0f%%", id(soc).state);'
+      - delay: 30s
+      - button.press: wake_server
+
+  - platform: template
+    id: grid_notify
+    lambda: |-
+      float v = id(grid_voltage).state;
+      if (std::isnan(v)) return {};
+      return v > 180;
+    filters:
+      - delayed_on_off: 1min
+    on_release:
+      - lambda: id(grid_lost_ms) = millis();
+      - script.execute:
+          id: tg
+          text: !lambda 'return str_sprintf("⚠️ Мережа зникла, батарея %.0f%%", id(soc).state);'
+    on_press:
+      - script.execute:
+          id: tg
+          text: !lambda |-
+            if (!id(grid_lost_ms)) return str_sprintf("✅ Мережа з'явилася, батарея %.0f%%", id(soc).state);
+            unsigned m = (millis() - id(grid_lost_ms)) / 60000;
+            return str_sprintf("✅ Мережа з'явилася (не було %u год %u хв), батарея %.0f%%", m / 60, m % 60, id(soc).state);
+
+  - platform: template
+    id: soc_low
+    trigger_on_initial_state: true
+    lambda: |-
+      float s = id(soc).state;
+      if (std::isnan(s)) return {};
+      if (s < 25) return true;
+      if (s >= 30) return false;
+      return {};
+    on_press:
+      - script.execute:
+          id: tg
+          text: !lambda 'return str_sprintf("🔋 Батарея нижче 25%%: %.0f%%", id(soc).state);'
+
+  - platform: gpio
+    id: btn_light
+    pin:
+      number: GPIO32
+      mode: INPUT_PULLUP
+      inverted: true
+    on_press:
+      - script.execute: backlight_on
+
+  - platform: gpio
+    id: btn_wake
+    pin:
+      number: GPIO33
+      mode: INPUT_PULLUP
+      inverted: true
+    on_press:
+      - button.press: wake_server
+
+  - platform: gpio
+    id: btn_boiler
+    pin:
+      number: GPIO25
+      mode: INPUT_PULLUP
+      inverted: true
+    filters:
+      - delayed_on: 30ms
+    on_press:
+      - lambda: id(boiler_want_set).execute(!id(boiler_want), "кнопкою на коробці");
+      - script.execute: boiler_sync
+
+switch:
+  - platform: template
+    name: Boiler
+    restore_mode: DISABLED
+    lambda: return id(boiler_want);
+    turn_on_action:
+      - lambda: id(boiler_want_set).execute(true, "у вебі");
+      - script.execute: boiler_sync
+    turn_off_action:
+      - lambda: id(boiler_want_set).execute(false, "у вебі");
+      - script.execute: boiler_sync
+
+button:
+  - platform: wake_on_lan
+    id: wake_server
+    name: Wake server
+    target_mac_address: !secret server_mac
+  - platform: template
+    name: Telegram test
+    on_press:
+      - script.execute:
+          id: tg
+          text: "🧪 Монітор живлення на зв'язку"
+
+output:
+  - platform: gpio
+    id: backlight_out
+    pin: GPIO22
+
+light:
+  - platform: binary
+    id: backlight
+    output: backlight_out
+    restore_mode: ALWAYS_ON
+
+script:
+  - id: boiler_sync
+    then:
+      - lambda: |-
+          if (!network::is_connected()) return;
+          TuyaStatus st;
+          id(plug_ok) = tuya_query("${plug_ip}", "${tuya_key}", &st);
+          if (!id(plug_ok)) return;
+          static uint32_t last_ok_ms = millis();
+          uint32_t silent_s = (millis() - last_ok_ms) / 1000;
+          last_ok_ms = millis();
+          if (id(plug_cmd) != -1 && st.on != (bool) id(plug_cmd))
+            id(boiler_want_set).execute(st.on, silent_s >= 600
+                ? str_sprintf("таймером розетки, зв'язку з нею не було %u хв", (unsigned) (silent_s / 60))
+                : std::string("на розетці (застосунок Tuya або її кнопка)"));
+          id(plug_cmd) = id(plug_on) = st.on;
+          id(boiler_heating).publish_state(st.on && st.power_w > BOILER_HEATING_W);
+          float boiler_w = boiler_load_w(st.on, st.power_w);
+          id(boiler_power).publish_state(boiler_w);
+          static BoilerGate gate;
+          BoilerIn in{id(grid_voltage).state > 180, id(grid_power).state, id(load_power).state, boiler_w, id(soc).state};
+          bool allowed = boiler_gate_update(gate, in, millis());
+          if (id(boiler_allowed) && !allowed)
+            esph_log_w("boiler", "auto-off: grid=%d grid_w=%.0f load_w=%.0f boiler_w=%.0f soc=%.0f", in.grid, in.grid_w,
+                     in.load_w, in.boiler_w, in.soc);
+          id(boiler_allowed) = allowed;
+          if (std::isnan(id(soc).state)) return;
+          bool target = id(boiler_want) && allowed;
+          if (st.on != target) {
+            if (!tuya_set_dp("${plug_ip}", "${tuya_key}", 1, target ? "true" : "false")) return;
+            id(plug_cmd) = id(plug_on) = target;
+          }
+          if (target && st.countdown_s >= 0 && st.countdown_s < 600) tuya_set_dp("${plug_ip}", "${tuya_key}", 9, "900");
+  - id: boiler_want_set
+    parameters:
+      want: bool
+      src: string
+    then:
+      - lambda: |-
+          if (id(boiler_want) == want) return;
+          id(boiler_want) = want;
+          id(tg).execute(str_sprintf("%s Бойлер %s %s", want ? "🔥" : "💤", want ? "увімкнено" : "вимкнено", src.c_str()));
+  - id: tg
+    mode: queued
+    max_runs: 5
+    parameters:
+      text: string
+    then:
+      - http_request.post:
+          url: https://api.telegram.org/bot${tg_token}/sendMessage
+          request_headers:
+            Content-Type: application/json
+          json:
+            chat_id: "${tg_chat}"
+            text: !lambda return text;
+          on_response:
+            then:
+              - lambda: 'esph_log_i("tg", "status %d, %s", response->status_code, text.c_str());'
+          on_error:
+            then:
+              - lambda: 'esph_log_w("tg", "send failed, %s", text.c_str());'
+  - id: backlight_on
+    mode: restart
+    then:
+      - light.turn_on: backlight
+      - delay: 30s
+      - light.turn_off: backlight
+
+spi:
+  clk_pin: GPIO18
+  mosi_pin: GPIO23
+
+font:
+  - file: "gfonts://Roboto@700"
+    id: f_title
+    size: 26
+    glyphsets: [GF_Latin_Core, GF_Cyrillic_Core]
+  - file: "gfonts://Roboto@700"
+    id: f_huge
+    size: 64
+    glyphs: "0123456789%-."
+  - file: "gfonts://Roboto"
+    id: f_small
+    size: 20
+    glyphsets: [GF_Latin_Core, GF_Cyrillic_Core]
+
+display:
+  - platform: mipi_spi
+    model: ST7789V
+    dimensions:
+      width: 240
+      height: 240
+    dc_pin: GPIO16
+    reset_pin: GPIO4
+    spi_mode: MODE3
+    invert_colors: true
+    update_interval: 2s
+    lambda: |-
+      if (isnan(id(soc).state)) {
+        it.fill(Color(60, 60, 60));
+        it.print(120, 120, id(f_small), Color::WHITE, TextAlign::CENTER, "нема зв'язку з Deye");
+        return;
+      }
+      bool grid = id(grid_ok).state;
+      it.fill(grid ? Color(0, 90, 0) : Color(140, 0, 0));
+      it.print(120, 8, id(f_title), Color::WHITE, TextAlign::TOP_CENTER, grid ? "МЕРЕЖА Є" : "НЕМАЄ МЕРЕЖІ");
+      it.printf(120, 50, id(f_huge), Color::WHITE, TextAlign::TOP_CENTER, "%.0f%%", id(soc).state);
+      it.printf(10, 130, id(f_small), Color::WHITE, "Навантаж.: %.0f W", id(load_power).state);
+      const char *boiler = !id(plug_ok) ? "нема зв'язку"
+                           : id(boiler_want) && !id(boiler_allowed) ? "авто-вимк."
+                           : id(boiler_heating).state ? "гріє"
+                           : id(plug_on) ? "увімк." : "вимк.";
+      it.printf(10, 155, id(f_small), Color::WHITE, "Бойлер: %s", boiler);
+      it.printf(10, 180, id(f_small), Color::WHITE, "Мережа: %.0f W, %.0f V", id(grid_power).state, id(grid_voltage).state);
+      if (id(shutdown_request).state) it.print(120, 232, id(f_small), Color(255, 220, 0), TextAlign::BOTTOM_CENTER, "СЕРВЕР ВИМКНЕНО");

@@ -1,0 +1,4 @@
+esphome==2026.10.2
+pysolarmanv5==3.0.6
+tinytuya==1.20.0
+pyserial==3.5
