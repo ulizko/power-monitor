@@ -6,6 +6,9 @@ substitutions:
   tg_token: !secret telegram_token
   tg_chat: !secret telegram_chat_id
 
+packages:
+  settings: !include settings.yaml
+
 esphome:
   name: power-monitor
   includes:
@@ -290,7 +293,10 @@ script:
           id(boiler_heating).publish_state(st.on && st.power_w > BOILER_HEATING_W);
           float boiler_w = boiler_load_w(st.on, st.power_w);
           id(boiler_power).publish_state(boiler_w);
-          static BoilerGate gate;
+          static_assert(${boiler_grid_on_w} < ${boiler_grid_off_w} && ${boiler_battery_on_w} < ${boiler_battery_off_w},
+                        "settings.yaml: boiler on threshold must be below off threshold");
+          static BoilerGate gate{true, 0, false, {${boiler_grid_off_w}, ${boiler_grid_on_w}, ${boiler_battery_off_w},
+                                                  ${boiler_battery_on_w}, ${boiler_on_delay_min} * 60000u}};
           BoilerIn in{id(grid_voltage).state > 180, id(grid_power).state, id(load_power).state, boiler_w, id(soc).state};
           bool allowed = boiler_gate_update(gate, in, millis());
           if (id(boiler_allowed) && !allowed)

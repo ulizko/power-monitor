@@ -3,11 +3,11 @@
 #include <cstdint>
 
 struct BoilerIn { bool grid; float grid_w, load_w, boiler_w, soc; };
-struct BoilerGate { bool allowed = true; uint32_t ok_since = 0; bool timing = false; };
+struct BoilerLimits { float grid_cut, grid_on, battery_cut, battery_on; uint32_t on_delay_ms; };
+struct BoilerGate { bool allowed = true; uint32_t ok_since = 0; bool timing = false; BoilerLimits lim; };
 
-constexpr uint32_t BOILER_ON_DELAY_MS = 180000;
 constexpr float BOILER_HEATING_W = 50;
-constexpr float BOILER_RATED_W = 1500, GRID_CUT_W = 6500, GRID_ON_W = 5500, BATTERY_CUT_W = 4800, BATTERY_ON_W = 3500;
+constexpr float BOILER_RATED_W = 1500;
 inline float boiler_load_w(bool on, float measured) { return on ? std::fmax(measured, BOILER_RATED_W) : 0; }
 
 inline bool boiler_gate_update(BoilerGate &g, const BoilerIn &in, uint32_t now_ms) {
@@ -15,8 +15,9 @@ inline bool boiler_gate_update(BoilerGate &g, const BoilerIn &in, uint32_t now_m
   if (std::isnan(net) || std::isnan(in.soc)) return g.allowed;
 
   float total = net + BOILER_RATED_W;
-  bool cut = in.grid ? total > GRID_CUT_W : (total > BATTERY_CUT_W || in.soc < 50);
-  bool ok = in.grid ? total < GRID_ON_W : (total < BATTERY_ON_W && in.soc >= 50);
+  const BoilerLimits &l = g.lim;
+  bool cut = in.grid ? total > l.grid_cut : (total > l.battery_cut || in.soc < 50);
+  bool ok = in.grid ? total < l.grid_on : (total < l.battery_on && in.soc >= 50);
 
   if (cut) {
     g.allowed = false;
@@ -27,7 +28,7 @@ inline bool boiler_gate_update(BoilerGate &g, const BoilerIn &in, uint32_t now_m
     } else if (!g.timing) {
       g.timing = true;
       g.ok_since = now_ms;
-    } else if (now_ms - g.ok_since >= BOILER_ON_DELAY_MS) {
+    } else if (now_ms - g.ok_since >= l.on_delay_ms) {
       g.allowed = true;
       g.timing = false;
     }
