@@ -36,6 +36,11 @@ ota:
   - platform: esphome
     password: !secret ota_password
 
+api:
+  encryption:
+    key: !secret api_key
+  reboot_timeout: 0s  # HA's server is shut down during outages; the default 15 min would reboot the board
+
 web_server:
   port: 80
   auth:
@@ -105,32 +110,46 @@ sensor:
     id: soc
     name: Battery SOC
     unit_of_measurement: "%"
+    device_class: battery
+    state_class: measurement
   - platform: template
     id: battery_voltage
     name: Battery voltage
     unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
     accuracy_decimals: 2
   - platform: template
     id: battery_power
     name: Battery power
     unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
   - platform: template
     id: grid_voltage
     name: Grid voltage
     unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
     accuracy_decimals: 1
   - platform: template
     id: grid_power
     name: Grid power
     unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
   - platform: template
     id: load_power
     name: Load power
     unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
   - platform: template
     id: boiler_power
     name: Boiler power
     unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
   - platform: wifi_signal
     name: Wi-Fi signal
     update_interval: 10s

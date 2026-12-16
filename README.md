@@ -55,7 +55,7 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 brew install mbedtls@3
 ```
 
-У `secrets.yaml` потрібні: `wifi_ssid`, `wifi_password`, `ota_password`, `web_password`, `tuya_key` (16 символів, з `tinytuya wizard`), `telegram_token`, `telegram_chat_id`, `solarman_logger_sn` (з наліпки логера, в лапках), `server_mac` (сервер для Wake-on-LAN, в лапках).
+У `secrets.yaml` потрібні: `wifi_ssid`, `wifi_password`, `ota_password`, `web_password`, `tuya_key` (16 символів, з `tinytuya wizard`), `telegram_token`, `telegram_chat_id`, `solarman_logger_sn` (з наліпки логера, в лапках), `server_mac` (сервер для Wake-on-LAN, в лапках), `api_key` (`openssl rand -base64 32`, ним же підключається Home Assistant).
 
 ## Тести на Mac
 
@@ -87,7 +87,7 @@ P=$(brew --prefix mbedtls@3); c++ -std=c++17 -I$P/include test_tuya_v35.cpp -L$P
 .venv/bin/esphome run power-monitor.yaml --device /dev/cu.usbserial-0001 --no-logs
 ```
 
-Лог: вебсторінка `http://192.168.50.108` (логін `power`, пароль `web_password`). `api:` вимкнено, тому `esphome logs` по мережі не працює. Повний лог від старту можна читати лише по кабелю. Розшифрувати crash backtrace:
+Лог: вебсторінка `http://192.168.50.108` (логін `power`, пароль `web_password`). `esphome logs` по мережі теж працює через `api:` (ключ `api_key`). Повний лог від старту можна читати лише по кабелю. Розшифрувати crash backtrace:
 
 ```bash
 ~/Library/Caches/esphome/idf/tools/xtensa-esp-elf/*/xtensa-esp-elf/bin/xtensa-esp32-elf-addr2line -pfiaC -e .esphome/build/power-monitor/build/firmware.elf <адреси>
