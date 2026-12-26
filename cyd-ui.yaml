@@ -1,0 +1,159 @@
+esphome:
+  includes:
+    - touch_hold.h
+  on_boot:
+    - then:
+        - script.execute: backlight_on
+
+spi:
+  - id: lcd_spi
+    clk_pin: GPIO14
+    mosi_pin: GPIO13
+  - id: touch_spi
+    clk_pin: GPIO25
+    mosi_pin: GPIO32
+    miso_pin: GPIO39
+
+output:
+  - platform: ledc
+    id: backlight_out
+    pin: GPIO21
+    frequency: 20kHz
+
+light:
+  - platform: monochromatic
+    id: backlight
+    output: backlight_out
+    gamma_correct: 1.0
+    default_transition_length: 0s
+    restore_mode: ALWAYS_ON
+
+globals:
+  - id: pressed_zone
+    type: int
+    initial_value: "0"
+
+script:
+  - id: backlight_on
+    mode: restart
+    then:
+      - light.turn_on:
+          id: backlight
+          brightness: 100%
+      - delay: 30s
+      - light.turn_on:
+          id: backlight
+          brightness: ${screen_dim}
+  - id: button_flash
+    mode: restart
+    parameters:
+      zone: int
+    then:
+      - lambda: id(pressed_zone) = zone;
+      - component.update: lcd
+      - delay: 500ms
+      - lambda: id(pressed_zone) = 0;
+      - component.update: lcd
+
+touchscreen:
+  - platform: xpt2046  # no interrupt_pin: the driver then polls every 50ms, which touch_hold.h counts on
+    id: touch
+    spi_id: touch_spi
+    cs_pin: GPIO33
+    display: lcd
+    calibration:
+      x_min: 250
+      x_max: 3820
+      y_min: 320
+      y_max: 3860
+    transform:
+      swap_xy: true
+    on_touch:
+      - script.execute: backlight_on
+
+binary_sensor:
+  - platform: template
+    id: grid_changed
+    lambda: |-
+      float v = id(grid_voltage).state;
+      if (std::isnan(v)) return {};
+      return v > 180;
+    filters:
+      - delayed_on_off: 10s
+    on_press:
+      - script.execute: backlight_on
+    on_release:
+      - script.execute: backlight_on
+
+interval:
+  - interval: 50ms
+    then:
+      - lambda: |-
+          static TouchHold hold;
+          auto t = id(touch).get_touch();
+          int zone = touch_hold_update(hold, !t || t->y < 178 ? 0 : t->x < 160 ? 1 : 2);
+          if (!zone) return;
+          id(button_flash).execute(zone);
+          if (zone == 1) {
+            id(boiler_want_set).execute(!id(boiler_want), "кнопкою на екрані");
+            id(boiler_sync).execute();
+          } else {
+            id(wake_server).press();
+          }
+
+font:
+  - file: "gfonts://Roboto@700"
+    id: f_title
+    size: 26
+    glyphsets: [GF_Latin_Core, GF_Cyrillic_Core]
+  - file: "gfonts://Roboto@700"
+    id: f_huge
+    size: 48
+    glyphs: "0123456789%-."
+  - file: "gfonts://Roboto"
+    id: f_small
+    size: 16
+    glyphsets: [GF_Latin_Core, GF_Cyrillic_Core]
+  - file: "gfonts://Roboto"
+    id: f_button
+    size: 20
+    glyphs: "БСверйло"
+
+display:
+  - platform: mipi_spi
+    id: lcd
+    model: ESP32-2432S028-7789
+    spi_id: lcd_spi
+    rotation: 90
+    invert_colors: false
+    update_interval: 2s
+    lambda: |-
+      bool data = !std::isnan(id(soc).state);
+      bool grid = id(grid_ok).state;
+      it.fill(!data ? Color(60, 60, 60) : grid ? Color(0, 90, 0) : Color(140, 0, 0));
+      it.print(160, 8, id(f_title), Color::WHITE, TextAlign::TOP_CENTER,
+               !data ? "Нема зв'язку з Deye" : grid ? "МЕРЕЖА Є" : "НЕМАЄ МЕРЕЖІ");
+      if (data) {
+        it.printf(10, 70, id(f_huge), Color::WHITE, "%.0f%%", id(soc).state);
+        it.printf(134, 62, id(f_small), Color::WHITE, "Навантаж.: %.0f W", id(load_power).state);
+        it.printf(134, 89, id(f_small), Color::WHITE, "Мережа: %.0f W, %.0f V", id(grid_power).state, id(grid_voltage).state);
+      }
+      const char *boiler = !id(plug_ok) ? "нема зв'язку"
+                           : id(boiler_want) && !id(boiler_allowed) ? "авто-вимк."
+                           : id(boiler_heating).state ? "гріє"
+                           : id(plug_on) ? "увімк." : "вимк.";
+      it.printf(134, 116, id(f_small), Color::WHITE, "Бойлер: %s", boiler);
+      if (id(shutdown_request).state)
+        it.print(160, 152, id(f_small), Color(255, 220, 0), TextAlign::TOP_CENTER, "СЕРВЕР ВИМКНЕНО");
+      auto button = [&](int x, int zone, const char *label) {
+        bool pressed = id(pressed_zone) == zone;
+        if (pressed) {
+          it.filled_rectangle(x, 186, 146, 46, Color::WHITE);
+        } else {
+          it.rectangle(x, 186, 146, 46, Color::WHITE);
+          it.rectangle(x + 1, 187, 144, 44, Color::WHITE);
+        }
+        it.print(x + 73, 209, id(f_button), pressed ? Color::BLACK : Color::WHITE, TextAlign::CENTER, label);
+      };
+      button(10, 1, "Бойлер");
+      button(164, 2, "Сервер");
