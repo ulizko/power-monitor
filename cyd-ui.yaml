@@ -73,7 +73,7 @@ touchscreen:
 
 binary_sensor:
   - platform: template
-    id: grid_changed
+    id: grid_known
     lambda: |-
       float v = id(grid_voltage).state;
       if (std::isnan(v)) return {};
@@ -128,8 +128,8 @@ display:
     invert_colors: false
     update_interval: 2s
     lambda: |-
-      bool data = !std::isnan(id(soc).state);
-      bool grid = id(grid_ok).state;
+      bool data = !std::isnan(id(soc).state) && id(grid_known).has_state();
+      bool grid = id(grid_known).state;
       it.fill(!data ? Color(60, 60, 60) : grid ? Color(0, 90, 0) : Color(140, 0, 0));
       it.print(160, 8, id(f_title), Color::WHITE, TextAlign::TOP_CENTER,
                !data ? "Нема зв'язку з Deye" : grid ? "МЕРЕЖА Є" : "НЕМАЄ МЕРЕЖІ");

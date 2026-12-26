@@ -37,6 +37,13 @@ int main() {
     assert(feed(h, 2, 19) == 0);
     assert(touch_hold_update(h, 2) == 2);
   }
+  {  // slide_after_action_does_nothing
+    TouchHold h;
+    assert(feed(h, 2, 20) == 1);
+    assert(feed(h, 1, 200) == 0);
+    touch_hold_update(h, 0);
+    assert(feed(h, 1, 20) == 1);
+  }
   {  // stall_does_not_count: the loop stall yields one stale sample, then release
     TouchHold h;
     assert(feed(h, 1, 5) == 0);
